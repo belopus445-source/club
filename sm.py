@@ -9,6 +9,8 @@ import threading
 import sys
 import json
 import re
+import os
+import secrets
 from datetime import datetime
 
 HOST = '0.0.0.0'
@@ -54,6 +56,20 @@ def broadcast_devices():
     payload = ("DEVICES:" + json.dumps(snap, ensure_ascii=False) + "\n").encode('utf-8')
     for s in socks:
         send(s, payload)
+
+
+def renamed_sound_name(fname):
+    """Сервер сам меняет имя звука при отправке на устройство.
+
+    Исходное имя (с пробелами/кириллицей/коллизия на разных ПК) заменяется
+    на безопасное случайное, расширение аудиофайла сохраняется:
+    ``мой трек.mp3`` -> ``sound_9f31ac....mp3``.
+    """
+    ext = os.path.splitext(str(fname))[1].lower()
+    ext = re.sub(r"[^a-z0-9]", "", ext)
+    if ext not in ("mp3", "wav", "ogg", "m4a", "flac", "aac"):
+        ext = "mp3"
+    return f"sound_{secrets.token_hex(6)}.{ext}"
 
 
 def find_device_socket(dev_id):
@@ -122,6 +138,10 @@ def handle_admin(sock, address):
                         break
                     payload = buf[nl + 1:need]
                     buf = buf[need:]
+                    # при отправке звука сервер меняет его имя сам
+                    orig_fname = fname
+                    if action.lower() == "sound":
+                        fname = renamed_sound_name(fname)
                     pkt = f"PUSH:{action}:{fname}:{len(payload)}\n".encode() + payload
                     if dev == "ALL":
                         with lock:
@@ -133,7 +153,9 @@ def handle_admin(sock, address):
                         target = find_device_socket(dev)
                         if target:
                             send(target, pkt)
-                            log(f"[PUSH] {dev} ← {action}:{fname} ({size} Б)")
+                            log(f"[PUSH] {dev} ← {action}:{fname} ({size} Б)"
+                                + (f" [имя звука изменено: {orig_fname} -> {fname}]"
+                                   if fname != orig_fname else ""))
                         else:
                             send(sock, sys_text(f"[!] {dev} офлайн — файл не отправлен"))
 
