@@ -76,6 +76,7 @@ state_lock = threading.Lock()
 devices = []
 frames = {}        # dev -> (jpeg, origW, origH)
 camframes = {}     # dev -> jpeg
+cam_seen = set()   # dev, от которых уже ловили кадры вебки (для лога 1 раз)
 log_lines = []
 hub_sock = None
 hub_send_lock = threading.Lock()
@@ -411,6 +412,7 @@ def hub_connect_loop():
             devices.clear()
             frames.clear()
             camframes.clear()
+            cam_seen.clear()
         time.sleep(5)
 
 
@@ -473,6 +475,11 @@ def hub_listener(s):
             elif mcm:
                 with state_lock:
                     camframes[mcm.group(1)] = payload
+                    first_cam = mcm.group(1) not in cam_seen
+                    cam_seen.add(mcm.group(1))
+                if first_cam:
+                    log(f"📷 Вебка {mcm.group(1)}: кадры пошли "
+                        f"({len(payload)} Б) — поток до панели доходит")
             elif ma:
                 pass  # микрофон в веб-панели не слушаем — отбрасываем
             elif mt:
@@ -705,6 +712,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 <div id="cammodal">
   <div class="bar">
     <b id="ctitle" style="color:#8899bb"></b>
+    <span id="cstatus" style="color:#8899bb;font-size:12px"></span>
     <button class="red" onclick="closeCam()">✕ Закрыть</button>
   </div>
   <img id="cimg">
@@ -1213,7 +1221,12 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-/* ---------- камера ---------- */
+/* ---------- камера ----------
+   Кадры запрашиваем ПОСЛЕДОВАТЕЛЬНО через fetch (как экран выше):
+   следующий запрос — только после ответа на предыдущий.
+   Старый вариант вешал img.src каждые 700мс по таймеру: на медленной
+   сети каждый новый запрос отменял предыдущий, картинка не успевала
+   загрузиться никогда — видео потока не было. */
 function openCam(dev){
   if(!needActive())return;
   if(!features().camera) return premiumNeeded('Камера — функция дорогой подписки.');
@@ -1221,19 +1234,46 @@ function openCam(dev){
   if(camDev!==null) closeCam();
   camDev=dev;
   $('ctitle').textContent='Камера: '+devName(dev);
+  $('cstatus').textContent='ждём кадры с веб-камеры…';
   $('cammodal').style.display='flex';
   postCmd(dev,'CAM:1');
-  camTimer=setInterval(()=>{
-    if(camDev===null) return;
+  refreshCam();
+}
+async function refreshCam(){
+  if(camDev===null) return;
+  try{
+    const r=await fetch('/camframe?dev='+encodeURIComponent(camDev)
+      +'&t='+Date.now(), {cache:'no-store'});
+    if(r.status===403){
+      $('cstatus').textContent='🔒 камера — только в дорогой подписке';
+      camTimer=null;
+      return;
+    }
+    if(!r.ok) throw 0;   // 404: клиент ещё не прислал первый кадр
+    const blob=await r.blob();
     const img=$('cimg');
-    img.src='/camframe?dev='+encodeURIComponent(camDev)+'&t='+Date.now();
-  },700);
+    const url=URL.createObjectURL(blob);
+    if(img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+    img.src=url; img.dataset.url=url;
+    $('cstatus').textContent='кадры идут · ' + new Date().toLocaleTimeString();
+    camTimer=setTimeout(refreshCam,200);
+  }catch(e){
+    if(camDev!==null)
+      $('cstatus').textContent='ждём кадры… ПК ещё не прислал первый кадр с вебки';
+    camTimer=setTimeout(refreshCam,700);
+  }
 }
 function closeCam(){
-  if(camTimer){ clearInterval(camTimer); camTimer=null; }
+  if(camTimer){ clearTimeout(camTimer); camTimer=null; }
   if(camDev!==null) postCmd(camDev,'CAM:0');
   camDev=null;
   const c=$('cammodal'); if(c) c.style.display='none';
+  const img=$('cimg');
+  if(img){
+    if(img.dataset.url){ URL.revokeObjectURL(img.dataset.url); delete img.dataset.url; }
+    img.src='';
+  }
+  const st=$('cstatus'); if(st) st.textContent='';
 }
 
 /* ---------- стена ---------- */
@@ -1436,6 +1476,13 @@ class Handler(BaseHTTPRequestHandler):
             dev = unquote(qs.get('dev', [''])[0])
             with state_lock:
                 jpeg = camframes.get(dev)
+                if not jpeg and dev:
+                    # запасной вариант: имя ПК могло отличаться регистром/пробелами
+                    low = dev.strip().lower()
+                    for k, v in camframes.items():
+                        if k.strip().lower() == low:
+                            jpeg = v
+                            break
             if not jpeg:
                 self._send(404, b'no frame', 'text/plain')
                 return
@@ -1727,6 +1774,14 @@ class Handler(BaseHTTPRequestHandler):
                                "(20 руб/неделя, 50 руб/месяц)"})
                 return
             ok = hub_cmd(dev, cmd)
+            if up.startswith("CAM:"):
+                if up.startswith("CAM:1"):
+                    with state_lock:
+                        cam_seen.discard(dev)
+                    log(f"📷 Вебка вкл: CAM:1 -> {dev} [{user['username']}]"
+                        + ("" if ok else " (хост офлайн!)"))
+                else:
+                    log(f"📷 Вебка выкл: CAM:0 -> {dev} [{user['username']}]")
             self._send(200, b'ok' if ok else b'offline', 'text/plain')
             return
 

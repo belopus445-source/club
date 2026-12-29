@@ -223,6 +223,7 @@ def handle_client(sock, address):
     broadcast_devices()
 
     buf = b""
+    cam_first_logged = False
     try:
         while True:
             data = recv(sock)
@@ -285,6 +286,10 @@ def handle_client(sock, address):
                     out = f"FROM:{dev_id}:FILE:{m3.group(1)}:{size}\n".encode() + payload
                 for a in socks:
                     send(a, out)
+                if mc and not cam_first_logged:
+                    cam_first_logged = True
+                    log(f"[CAM] {dev_id}: клиент прислал первый кадр вебки "
+                        f"({size} Б) — пробрасываю в панель")
     finally:
         with lock:
             devices.pop(sock, None)
